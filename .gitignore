@@ -3,3 +3,4 @@ xtool/
 *.ipa
 .bsp/
 *.xcodeproj/
+project.swiftpm.yml

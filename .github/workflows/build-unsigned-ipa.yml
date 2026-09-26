@@ -6,7 +6,8 @@ name: Build unsigned IPA (reusable)
 # kind:
 #   xcode    -> existing .xcodeproj or .xcworkspace (set `project` + `scheme`)
 #   xcodegen -> project.yml in project_dir (XcodeGen generates the .xcodeproj)
-#   swiftpm  -> xtool-style SwiftPM app (Package.swift + xtool.yml): built with `xtool dev build --ipa`
+#   swiftpm  -> xtool-style SwiftPM app (Package.swift + xtool.yml): XcodeGen spec auto-generated from
+#               Sources/<Name> + xtool.yml bundleID (no external package deps), then xcodebuild
 #   flutter  -> Flutter app: `flutter build ios --release --no-codesign`
 #
 # Call it from another repo:
@@ -59,14 +60,51 @@ jobs:
           if [ -n "${{ inputs.xcode_path }}" ]; then sudo xcode-select --switch "${{ inputs.xcode_path }}/Contents/Developer"; fi
           xcodebuild -version
 
-      - name: Build (xcode / xcodegen)
-        if: inputs.kind == 'xcode' || inputs.kind == 'xcodegen'
+      - name: Generate Xcode project (swiftpm)
+        if: inputs.kind == 'swiftpm'
         working-directory: ${{ inputs.project_dir }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.kind }}" = xcodegen ]; then
+          # xtool-style SwiftPM app (Package.swift + xtool.yml). The xtool macOS binary hangs on CI,
+          # so we wrap the app sources in a generated XcodeGen spec and build with xcodebuild.
+          # Supports apps whose code lives in Sources/<Name> without external package dependencies.
+          test -f xtool.yml || { echo "xtool.yml missing"; exit 1; }
+          {
+            NAME=$(ls -d Sources/*/ | head -1 | xargs basename)
+            BID=$(awk -F': *' '/^bundleID:/{print $2}' xtool.yml | tr -d "\"'")
+            [ -n "$BID" ] || BID="io.github.unsigned.$NAME"
+            cat > project.swiftpm.yml <<YML
+          name: $NAME
+          options: { deploymentTarget: { iOS: "17.0" } }
+          targets:
+            $NAME:
+              type: application
+              platform: iOS
+              sources: [Sources/$NAME]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: $BID
+                  MARKETING_VERSION: "1.0.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  CODE_SIGNING_ALLOWED: NO
+          YML
+            cat project.swiftpm.yml
+          }
+
+      - name: Build (xcode / xcodegen / swiftpm)
+        if: inputs.kind == 'xcode' || inputs.kind == 'xcodegen' || inputs.kind == 'swiftpm'
+        working-directory: ${{ inputs.project_dir }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.kind }}" != xcode ]; then
             brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-            xcodegen generate
+            SPEC=project.yml; [ "${{ inputs.kind }}" = swiftpm ] && SPEC=project.swiftpm.yml
+            xcodegen generate --spec "$SPEC"
           fi
           PROJ="${{ inputs.project }}"
           if [ -z "$PROJ" ]; then
@@ -83,24 +121,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             | tail -150
           APP=$(find "$RUNNER_TEMP/app.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -1)
-          echo "APP=$APP" >> "$GITHUB_ENV"
-
-      - name: Build (swiftpm via xtool)
-        if: inputs.kind == 'swiftpm'
-        working-directory: ${{ inputs.project_dir }}
-        run: |
-          set -euo pipefail
-          # xtool on macOS uses the runner's Xcode SDK; no Apple ID needed for unsigned builds.
-          curl -fsSL https://github.com/xtool-org/xtool/releases/latest/download/xtool.app.zip -o "$RUNNER_TEMP/xtool.zip"
-          ditto -x -k "$RUNNER_TEMP/xtool.zip" "$RUNNER_TEMP/xt"
-          XT=$(find "$RUNNER_TEMP/xt" -path "*MacOS/xtool" -type f | head -1)
-          "$XT" --version
-          CFG=$(echo "${{ inputs.configuration }}" | tr '[:upper:]' '[:lower:]')
-          "$XT" dev build --configuration "$CFG" --ipa
-          IPA_IN=$(find xtool -maxdepth 2 -name "*.ipa" | head -1)
-          test -f "$IPA_IN"
-          mkdir -p "$RUNNER_TEMP/x" && (cd "$RUNNER_TEMP/x" && unzip -q "$GITHUB_WORKSPACE/${{ inputs.project_dir }}/$IPA_IN")
-          APP=$(find "$RUNNER_TEMP/x/Payload" -maxdepth 1 -name "*.app" | head -1)
           echo "APP=$APP" >> "$GITHUB_ENV"
 
       - name: Set up Flutter

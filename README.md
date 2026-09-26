@@ -27,7 +27,7 @@ jobs:
 |---|---|
 | `xcode` | `xcodebuild archive` on the `.xcodeproj`/`.xcworkspace` (runs `pod install` if a Podfile exists) with `CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO` |
 | `xcodegen` | `xcodegen generate` from `project.yml`, then as `xcode` |
-| `swiftpm` | xtool-style SwiftPM app (`Package.swift` + `xtool.yml`): `xtool dev build --ipa` (unsigned) |
+| `swiftpm` | xtool-style SwiftPM app (`Package.swift` + `xtool.yml`): an XcodeGen spec is generated from `Sources/<Name>` + `bundleID` (no external package deps), then as `xcode` |
 | `flutter` | `flutter build ios --release --no-codesign` |
 
 Outputs: workflow artifact + GitHub release `<tag_prefix>-<UTCdate>-<sha>` with the `.ipa` and a
