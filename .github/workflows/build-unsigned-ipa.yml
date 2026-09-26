@@ -1,0 +1,195 @@
+name: Build unsigned IPA (reusable)
+
+# Reusable workflow: builds an UNSIGNED .ipa (Payload/<App>.app zipped) on a macOS runner.
+# SideStore / LiveContainer / FlareStore re-sign it on the device.
+#
+# kind:
+#   xcode    -> existing .xcodeproj or .xcworkspace (set `project` + `scheme`)
+#   xcodegen -> project.yml in project_dir (XcodeGen generates the .xcodeproj)
+#   swiftpm  -> xtool-style SwiftPM app (Package.swift + xtool.yml): built with `xtool dev build --ipa`
+#   flutter  -> Flutter app: `flutter build ios --release --no-codesign`
+#
+# Call it from another repo:
+#   jobs:
+#     ipa:
+#       uses: Jeho974/ipa-build-template/.github/workflows/build-unsigned-ipa.yml@main
+#       with: { kind: xcodegen, project_dir: ., app_name: MyApp }
+#       permissions: { contents: write }
+
+on:
+  workflow_call:
+    inputs:
+      kind: { type: string, required: true, description: "xcode | xcodegen | swiftpm | flutter" }
+      project_dir: { type: string, default: "." }
+      project: { type: string, default: "", description: "xcode kind: path (relative to project_dir) of .xcodeproj or .xcworkspace; auto-detected if empty" }
+      scheme: { type: string, default: "", description: "xcode/xcodegen kind: scheme (defaults to app_name / project name)" }
+      app_name: { type: string, required: true, description: "Used for the .ipa file name and release title" }
+      configuration: { type: string, default: "Release" }
+      runner: { type: string, default: "macos-26" }
+      xcode_path: { type: string, default: "", description: "e.g. /Applications/Xcode_26.6.app (default: runner default Xcode)" }
+      flutter_version: { type: string, default: "" }
+      release: { type: boolean, default: true, description: "Attach IPA (+ SideStore source) to a GitHub release" }
+      tag_prefix: { type: string, default: "ipa" }
+      bundle_id: { type: string, default: "", description: "For the SideStore source JSON (read from Info.plist if empty)" }
+      source_name: { type: string, default: "" }
+      icon_url: { type: string, default: "" }
+    outputs:
+      tag: { value: "${{ jobs.build.outputs.tag }}" }
+      ipa_name: { value: "${{ jobs.build.outputs.ipa_name }}" }
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.pkg.outputs.tag }}
+      ipa_name: ${{ steps.pkg.outputs.ipa_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          if [ -n "${{ inputs.xcode_path }}" ]; then sudo xcode-select --switch "${{ inputs.xcode_path }}/Contents/Developer"; fi
+          xcodebuild -version
+
+      - name: Build (xcode / xcodegen)
+        if: inputs.kind == 'xcode' || inputs.kind == 'xcodegen'
+        working-directory: ${{ inputs.project_dir }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.kind }}" = xcodegen ]; then
+            brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+            xcodegen generate
+          fi
+          PROJ="${{ inputs.project }}"
+          if [ -z "$PROJ" ]; then
+            PROJ=$(ls -d *.xcworkspace 2>/dev/null | grep -v '^project.xcworkspace$' | head -1 || true)
+            [ -n "$PROJ" ] || PROJ=$(ls -d *.xcodeproj | head -1)
+          fi
+          if [ -f Podfile ] && [ ! -d Pods ]; then pod install; PROJ=$(ls -d *.xcworkspace | head -1); fi
+          SCHEME="${{ inputs.scheme }}"; [ -n "$SCHEME" ] || SCHEME="$(basename "${PROJ%.*}")"
+          case "$PROJ" in *.xcworkspace) FLAG=-workspace;; *) FLAG=-project;; esac
+          echo "Project=$PROJ Scheme=$SCHEME"
+          xcodebuild $FLAG "$PROJ" -scheme "$SCHEME" -configuration "${{ inputs.configuration }}" \
+            -sdk iphoneos -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/app.xcarchive" archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tail -150
+          APP=$(find "$RUNNER_TEMP/app.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -1)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Build (swiftpm via xtool)
+        if: inputs.kind == 'swiftpm'
+        working-directory: ${{ inputs.project_dir }}
+        run: |
+          set -euo pipefail
+          # xtool on macOS uses the runner's Xcode SDK; no Apple ID needed for unsigned builds.
+          curl -fsSL https://github.com/xtool-org/xtool/releases/latest/download/xtool.app.zip -o "$RUNNER_TEMP/xtool.zip"
+          ditto -x -k "$RUNNER_TEMP/xtool.zip" "$RUNNER_TEMP/xt"
+          XT=$(find "$RUNNER_TEMP/xt" -path "*MacOS/xtool" -type f | head -1)
+          "$XT" --version
+          CFG=$(echo "${{ inputs.configuration }}" | tr '[:upper:]' '[:lower:]')
+          "$XT" dev build --configuration "$CFG" --ipa
+          IPA_IN=$(find xtool -maxdepth 2 -name "*.ipa" | head -1)
+          test -f "$IPA_IN"
+          mkdir -p "$RUNNER_TEMP/x" && (cd "$RUNNER_TEMP/x" && unzip -q "$GITHUB_WORKSPACE/${{ inputs.project_dir }}/$IPA_IN")
+          APP=$(find "$RUNNER_TEMP/x/Payload" -maxdepth 1 -name "*.app" | head -1)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Set up Flutter
+        if: inputs.kind == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter_version }}
+          cache: true
+
+      - name: Build (flutter)
+        if: inputs.kind == 'flutter'
+        working-directory: ${{ inputs.project_dir }}
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build ios --release --no-codesign
+          APP=$(find build/ios/iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "APP=$PWD/${APP#./}" >> "$GITHUB_ENV"
+
+      - name: Package IPA
+        id: pkg
+        run: |
+          set -euo pipefail
+          test -d "$APP" || { echo "No .app produced"; exit 1; }
+          # Remove any leftover signature so the IPA is cleanly unsigned
+          rm -rf "$APP/_CodeSignature" "$APP/embedded.mobileprovision"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" 2>/dev/null || echo 1.0)
+          BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          SHORT=$(git rev-parse --short HEAD)
+          NAME="${{ inputs.app_name }}-$VERSION-$SHORT.ipa"
+          TAG="${{ inputs.tag_prefix }}-$(date -u +%Y%m%d-%H%M)-$SHORT"
+          mkdir -p "$RUNNER_TEMP/pkg/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/pkg/Payload/"
+          (cd "$RUNNER_TEMP/pkg" && zip -qry "$RUNNER_TEMP/$NAME" Payload)
+          file "$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          ls -lh "$RUNNER_TEMP/$NAME"
+          { echo "IPA=$RUNNER_TEMP/$NAME"; echo "NAME=$NAME"; echo "TAG=$TAG"; echo "VERSION=$VERSION"; echo "BID=$BID"
+            echo "SIZE=$(stat -f%z "$RUNNER_TEMP/$NAME")"; } >> "$GITHUB_ENV"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"; echo "ipa_name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: SideStore source JSON
+        env:
+          REPO: ${{ github.repository }}
+          APP_NAME: ${{ inputs.app_name }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          SOURCE_NAME: ${{ inputs.source_name }}
+          ICON_URL: ${{ inputs.icon_url }}
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+          e = os.environ
+          owner = e["REPO"].split("/")[0]
+          src = {
+            "name": e.get("SOURCE_NAME") or f"{e['APP_NAME']} ({owner} unsigned builds)",
+            "identifier": f"io.github.{owner.lower()}.{e['APP_NAME'].lower()}.source",
+            "apps": [{
+              "name": e["APP_NAME"],
+              "bundleIdentifier": e.get("BUNDLE_ID") or e["BID"],
+              "developerName": f"{owner} (unsigned build)",
+              "localizedDescription": f"{e['APP_NAME']}, unsigned IPA built on GitHub Actions. Re-signed on device by SideStore.",
+              "iconURL": e.get("ICON_URL", ""),
+              "versions": [{
+                "version": e["VERSION"],
+                "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "downloadURL": f"https://github.com/{e['REPO']}/releases/download/{e['TAG']}/{e['NAME']}",
+                "size": int(e["SIZE"]),
+              }],
+            }],
+          }
+          json.dump(src, open(os.path.join(e["RUNNER_TEMP"], "sidestore-source.json"), "w"), indent=2)
+          PY
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            ${{ env.IPA }}
+            ${{ runner.temp }}/sidestore-source.json
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" "$IPA" "$RUNNER_TEMP/sidestore-source.json" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "${{ inputs.app_name }} $VERSION (unsigned, $TAG)" \
+            --notes "Unsigned IPA built from ${GITHUB_SHA} (${{ inputs.kind }}). Install with SideStore / LiveContainer / FlareStore (they re-sign on device)."
+          echo "### IPA: https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$NAME" >> "$GITHUB_STEP_SUMMARY"

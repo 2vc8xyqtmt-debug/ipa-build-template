@@ -1,0 +1,23 @@
+name: Hello IPA (example)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "xcodegen | swiftpm"
+        default: xcodegen
+        type: choice
+        options: [xcodegen, swiftpm]
+
+permissions: {}
+
+jobs:
+  ipa:
+    uses: ./.github/workflows/build-unsigned-ipa.yml
+    permissions:
+      contents: write
+    with:
+      kind: ${{ inputs.kind || 'xcodegen' }}
+      project_dir: examples/HelloIPA
+      app_name: HelloIPA
+      tag_prefix: hello-${{ inputs.kind || 'xcodegen' }}
